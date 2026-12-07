@@ -276,21 +276,50 @@ function itemHtml(i, late) {
     <div class="act">${i.kind === 'previsao' ? '' : `<button class="pay" data-act="pagar" data-key="${i.kind}:${i.id}">Marcar como pago</button>`}</div></div>`;
 }
 
+// Multa e juros: a diferença paga a mais numa conta atrasada vira uma linha própria no DRE (igual ao bot).
+const SUB_JUROS = 'Multa e juros por atraso de boleto';
+// Atrasada = paga depois do próximo dia útil a partir do vencimento (fim de semana/feriado não gera multa).
+function atrasada(venc) {
+  let d = venc;
+  while ([0, 6].includes(new Date(d + 'T12:00:00').getDay()) || FERIADOS_FIXOS.includes(d.slice(5))) d = addDays(d, 1);
+  return d < HOJE;
+}
+function lerValor(s) {
+  let t = String(s).replace(/[R$\s]/g, '');
+  if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  else if (/^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
+  return /^\d+(\.\d{1,2})?$/.test(t) ? Number(t) : 0;
+}
+
 async function pagar(i, btn, ctx) {
   btn.disabled = true;
   try {
+    const late = !i.parcial && atrasada(i.venc);
+    const s = prompt((late ? 'Conta ATRASADA. Teve multa ou juros? ' : '') + `Confira o valor pago de "${i.desc}":`, i.valor ? i.valor.toFixed(2).replace('.', ',') : '');
+    if (s === null) { btn.disabled = false; return; }
+    const valor = lerValor(s);
+    if (!(valor > 0)) { showToast('Valor inválido'); btn.disabled = false; return; }
+    let juros = 0;
+    const dif = Math.round((valor - i.valor) * 100) / 100;
+    if (late && i.valor > 0 && dif > 0 && confirm(`Foram ${fmtMoney(dif)} a mais que o lançado.\n\nOK = é multa/juros (lança em linha separada no DRE)\nCancelar = o valor da conta é que mudou`)) juros = dif;
+    const valorConta = juros ? i.valor : valor;
+    let idConta = i.id, fornecedor = i.fornecedor || null;
     if (i.kind === 'despesa') {
-      await sbFetch('despesas?id=eq.' + i.id, { method: 'PATCH', headers: { 'Prefer': 'return=minimal' }, body: JSON.stringify({ pago_em: HOJE }) });
+      const feito = await sbFetch('despesas?id=eq.' + i.id + '&pago_em=is.null', { method: 'PATCH', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify({ pago_em: HOJE, valor: valorConta }) });
+      if (!feito.length) { showToast('Já estava paga'); await load(); return; }
     } else {
-      // Item fixo ainda não lançado no mês: informa o valor real, lança e já marca como pago.
-      const s = prompt(`Valor pago de "${i.desc}":`, i.valor || '');
-      if (s === null) { btn.disabled = false; return; }
-      const valor = parseFloat(String(s).replace(',', '.'));
-      if (isNaN(valor) || valor <= 0) { showToast('Valor inválido'); btn.disabled = false; return; }
+      // Item fixo ainda não lançado no mês: lança com o valor conferido e já marca como pago.
       const r = i.rec;
-      await sbFetch('despesas', { method: 'POST', headers: { 'Prefer': 'return=minimal' }, body: JSON.stringify([{
-        data: (i.parcial ? HOJE.slice(0, 7) : (i.comp || ctx.from.slice(0, 7))) + '-01', categoria: r.categoria, subcategoria: r.subcategoria, descricao: r.nome, valor: valor,
+      const criado = await sbFetch('despesas', { method: 'POST', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify([{
+        data: (i.parcial ? HOJE.slice(0, 7) : (i.comp || ctx.from.slice(0, 7))) + '-01', categoria: r.categoria, subcategoria: r.subcategoria, descricao: r.nome, valor: valorConta,
         origem: 'checklist', recorrente_id: r.id, vencimento: i.parcial ? HOJE : i.venc, pago_em: HOJE
+      }]) });
+      idConta = criado[0].id;
+    }
+    if (juros) {
+      await sbFetch('despesas', { method: 'POST', headers: { 'Prefer': 'return=minimal' }, body: JSON.stringify([{
+        data: HOJE, vencimento: HOJE, pago_em: HOJE, categoria: 'Despesas Financeiras', subcategoria: SUB_JUROS, descricao: 'Multa e juros — ' + i.desc,
+        valor: juros, fornecedor: fornecedor, origem: 'nota', observacao: `Multa/juros da despesa #${idConta} (venceu ${fmtDateFull(i.venc)}, pago ${fmtDateFull(HOJE)})`
       }]) });
     }
     showToast('Pago: ' + i.desc);
@@ -302,6 +331,8 @@ async function desfazer(id) {
   if (!confirm('Voltar esse item para "a pagar"?')) return;
   try {
     await sbFetch('despesas?id=eq.' + id, { method: 'PATCH', headers: { 'Prefer': 'return=minimal' }, body: JSON.stringify({ pago_em: null }) });
+    // a linha de multa/juros daquele pagamento sai junto
+    await sbFetch(`despesas?subcategoria=eq.${encodeURIComponent(SUB_JUROS)}&observacao=like.${encodeURIComponent('Multa/juros da despesa #' + Number(id) + ' (')}*`, { method: 'DELETE', headers: { 'Prefer': 'return=minimal' } });
     showToast('Pagamento desfeito');
     await load();
   } catch (e) { showToast('Erro: ' + e.message.slice(0, 80)); }
