@@ -157,7 +157,8 @@ async function load() {
   const compDe = r => r.venc_mes_seguinte ? localISO(new Date(ano, mes0 - 1, 1)).slice(0, 7) : from.slice(0, 7);
   const items = pend.map(d => ({
     kind: 'despesa', id: d.id, venc: d.vencimento, desc: d.descricao || d.subcategoria,
-    sub: d.subcategoria, valor: Number(d.valor), parcela: d.parcela_info, fornecedor: d.fornecedor,
+    // conta protestada: cobra o total do cartório (valor_boleto); "principal" é o valor original, que continua sendo o do DRE
+    sub: d.subcategoria, valor: Number(d.valor_boleto || d.valor), principal: d.valor_boleto ? Number(d.valor) : undefined, parcela: d.parcela_info, fornecedor: d.fornecedor,
     obs: [d.numero_nota && !(d.descricao || '').includes(d.numero_nota) ? 'NF ' + d.numero_nota : '', d.observacao].filter(Boolean).join(' | ')
   }));
   recs.filter(r => !jaLancado.has(r.id + '|' + compDe(r))).forEach(r => items.push({
@@ -301,8 +302,9 @@ async function pagar(i, btn, ctx) {
     if (!(valor > 0)) { showToast('Valor inválido'); btn.disabled = false; return; }
     let juros = 0;
     const dif = Math.round((valor - i.valor) * 100) / 100;
-    if (late && i.valor > 0 && dif > 0 && confirm(`Foram ${fmtMoney(dif)} a mais que o lançado.\n\nOK = é multa/juros (lança em linha separada no DRE)\nCancelar = o valor da conta é que mudou`)) juros = dif;
-    const valorConta = juros ? i.valor : valor;
+    if (i.principal !== undefined) juros = Math.max(0, Math.round((valor - i.principal) * 100) / 100); // protesto: o que passa do original é multa e juros
+    else if (late && i.valor > 0 && dif > 0 && confirm(`Foram ${fmtMoney(dif)} a mais que o lançado.\n\nOK = é multa/juros (lança em linha separada no DRE)\nCancelar = o valor da conta é que mudou`)) juros = dif;
+    const valorConta = i.principal !== undefined ? Math.min(valor, i.principal) : juros ? i.valor : valor;
     let idConta = i.id, fornecedor = i.fornecedor || null;
     if (i.kind === 'despesa') {
       const feito = await sbFetch('despesas?id=eq.' + i.id + '&pago_em=is.null', { method: 'PATCH', headers: { 'Prefer': 'return=representation' }, body: JSON.stringify({ pago_em: HOJE, valor: valorConta }) });
