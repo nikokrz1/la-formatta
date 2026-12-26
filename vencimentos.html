@@ -132,6 +132,30 @@ function nDiaUtil(ano, mes0, n) {
   }
   return vencDoMes(ano, mes0, 28);
 }
+// Feriados para o prazo de pagamento: os fixos + Consciência Negra + Carnaval, Sexta-feira Santa e Corpus Christi (igual ao bot).
+function pascoa(ano) { // algoritmo de Meeus/Jones/Butcher
+  const a = ano % 19, b = Math.floor(ano / 100), c = ano % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  return ano + '-' + pad(Math.floor((h + l - 7 * m + 114) / 31)) + '-' + pad(((h + l - 7 * m + 114) % 31) + 1);
+}
+function ehFeriado(iso) {
+  if (FERIADOS_FIXOS.includes(iso.slice(5)) || iso.slice(5) === '11-20') return true;
+  const p = pascoa(+iso.slice(0, 4));
+  return [addDays(p, -47), addDays(p, -2), addDays(p, 60)].includes(iso);
+}
+// Último dia para pagar sem atraso: vencimento em fim de semana/feriado vai para o próximo dia útil.
+// Juros pagos a pessoas ("Juros Fulano") não têm essa folga. Mesma regra do bot.
+function limite(i) {
+  let d = i.venc;
+  if (/^juros\s/i.test(i.desc || '')) return d;
+  while ([0, 6].includes(new Date(d + 'T12:00:00').getDay()) || ehFeriado(d)) d = addDays(d, 1);
+  return d;
+}
+const DIAS_SEM = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
+function notaPrazo(i) {
+  const l = limite(i);
+  return l === i.venc || l < HOJE ? '' : (ehFeriado(i.venc) ? 'feriado' : 'fim de semana') + ': pode pagar até ' + DIAS_SEM[new Date(l + 'T12:00:00').getDay()] + ' ' + fmtDate(l);
+}
 const vencFixo = (ano, mes0, r) => r.dia_util ? nDiaUtil(ano, mes0, r.dia_util) : vencDoMes(ano, mes0, r.dia_vencimento);
 
 let HOJE = localISO(new Date());
@@ -212,7 +236,7 @@ try { if (localStorage.getItem('venc_view') === 'lista') VIEW = 'lista'; } catch
 
 function linhaHtml(i, late) {
   const dias = Math.round((new Date(HOJE + 'T12:00:00') - new Date(i.venc + 'T12:00:00')) / 86400000);
-  const tags = [i.sub, late ? dias + (dias === 1 ? ' dia' : ' dias') + ' de atraso' : (i.venc === HOJE ? 'vence hoje' : ''),
+  const tags = [i.sub, late ? dias + (dias === 1 ? ' dia' : ' dias') + ' de atraso' : (i.venc === HOJE ? 'vence hoje' : ''), notaPrazo(i),
     i.kind === 'fixo' ? 'item fixo · previsto' : '', i.kind === 'previsao' ? 'previsão' : ''].filter(Boolean).join(' · ');
   return `<tr class="${late ? 'late' : ''}"${i.obs ? ` title="${esc(i.obs)}"` : ''}>
     <td class="d mono">${fmtDate(i.venc)}</td>
@@ -226,8 +250,9 @@ function render(items, pagos, ctx) {
   const fimSemana = addDays(HOJE, 7);
   const fimMes = localISO(new Date(ctx.ano, ctx.mes0 + 1, 0));
   const g = {
-    atrasados: items.filter(i => i.venc < HOJE),
-    hoje: items.filter(i => i.venc === HOJE),
+    atrasados: items.filter(i => limite(i) < HOJE),
+    hoje: items.filter(i => i.venc === HOJE || (i.venc < HOJE && limite(i) === HOJE)),
+    prazo: items.filter(i => i.venc < HOJE && limite(i) > HOJE),
     semana: items.filter(i => i.venc > HOJE && i.venc <= fimSemana),
     mes: items.filter(i => i.venc > fimSemana && i.venc <= fimMes),
     depois: items.filter(i => i.venc > fimMes && i.venc > fimSemana)
@@ -238,14 +263,14 @@ function render(items, pagos, ctx) {
   let html = `<div class="kpis">
     ${kpi(g.atrasados.length ? 'late' : '', 'Atrasado', g.atrasados)}
     ${kpi('', 'Hoje', g.hoje)}
-    ${kpi('', 'Próx. 7 dias', g.semana)}
+    ${kpi('', 'Próx. 7 dias', g.prazo.concat(g.semana))}
     ${kpi('total', 'Total a pagar', items)}
   </div>`;
 
   html += `<div class="viewtoggle"><button data-view="cartoes" class="${VIEW === 'cartoes' ? 'on' : ''}">▦ Quadros</button><button data-view="lista" class="${VIEW === 'lista' ? 'on' : ''}">☰ Lista</button></div>`;
   const grp = (cls, titulo, a) => !a.length ? '' : `<section class="grp ${cls}"><h2>${titulo}<span class="sub">${fmtMoney(soma(a))}</span></h2>` +
     (VIEW === 'lista' ? `<table class="lista">${a.map(i => linhaHtml(i, cls === 'late')).join('')}</table>` : a.map(i => itemHtml(i, cls === 'late')).join('')) + '</section>';
-  html += grp('late', 'Atrasados', g.atrasados) + grp('', 'Hoje', g.hoje) + grp('', 'Próximos 7 dias', g.semana) + grp('', 'Resto do mês', g.mes) + grp('', 'Meses seguintes', g.depois);
+  html += grp('late', 'Atrasados', g.atrasados) + grp('', 'Hoje', g.hoje) + grp('', 'Já venceu, ainda no prazo', g.prazo) + grp('', 'Próximos 7 dias', g.semana) + grp('', 'Resto do mês', g.mes) + grp('', 'Meses seguintes', g.depois);
   if (!items.length) html += '<div class="empty-state">Nada a pagar por enquanto. 🎉<br>Compromissos com vencimento (Telegram ou Checklist) aparecem aqui.</div>';
 
   if (pagos.length) {
@@ -268,7 +293,8 @@ function render(items, pagos, ctx) {
 
 function itemHtml(i, late) {
   const dias = Math.round((new Date(HOJE + 'T12:00:00') - new Date(i.venc + 'T12:00:00')) / 86400000);
-  const tag = late ? `<span class="badge late">${dias} ${dias === 1 ? 'dia' : 'dias'} de atraso</span>` : (i.venc === HOJE ? '<span class="badge warn">vence hoje</span>' : '');
+  const tag = late ? `<span class="badge late">${dias} ${dias === 1 ? 'dia' : 'dias'} de atraso</span>` : (i.venc === HOJE ? '<span class="badge warn">vence hoje</span>' : '')
+    + (notaPrazo(i) ? `<span class="badge warn">${notaPrazo(i)}</span>` : '');
   return `<div class="item ${late ? 'late' : ''}">
     <div><div class="t">${esc(i.desc)}${i.parcela ? ' <span class="badge">parcela ' + esc(i.parcela) + '</span>' : ''}</div>
       <div class="m"><span>vence ${fmtDate(i.venc)}</span><span class="badge">${esc(i.sub)}</span>${i.kind === 'fixo' ? '<span class="badge">item fixo · previsto</span>' : ''}${i.kind === 'previsao' ? '<span class="badge">previsão</span>' : ''}${tag}</div>
@@ -280,11 +306,7 @@ function itemHtml(i, late) {
 // Multa e juros: a diferença paga a mais numa conta atrasada vira uma linha própria no DRE (igual ao bot).
 const SUB_JUROS = 'Multa e juros por atraso de boleto';
 // Atrasada = paga depois do próximo dia útil a partir do vencimento (fim de semana/feriado não gera multa).
-function atrasada(venc) {
-  let d = venc;
-  while ([0, 6].includes(new Date(d + 'T12:00:00').getDay()) || FERIADOS_FIXOS.includes(d.slice(5))) d = addDays(d, 1);
-  return d < HOJE;
-}
+const atrasada = i => limite(i) < HOJE;
 function lerValor(s) {
   let t = String(s).replace(/[R$\s]/g, '');
   if (t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
@@ -295,7 +317,7 @@ function lerValor(s) {
 async function pagar(i, btn, ctx) {
   btn.disabled = true;
   try {
-    const late = !i.parcial && atrasada(i.venc);
+    const late = !i.parcial && atrasada(i);
     const s = prompt((late ? 'Conta ATRASADA. Teve multa ou juros? ' : '') + `Confira o valor pago de "${i.desc}":`, i.valor ? i.valor.toFixed(2).replace('.', ',') : '');
     if (s === null) { btn.disabled = false; return; }
     const valor = lerValor(s);
