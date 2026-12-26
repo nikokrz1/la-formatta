@@ -142,15 +142,21 @@ async function load() {
   const from = ano + '-' + pad(mes0 + 1) + '-01';
   const to = localISO(new Date(ano, mes0 + 1, 1));
 
-  const desde = addDays(HOJE, -35);
-  const [pend, pagos, recs, lancMes, folha] = await Promise.all([
+  const desde = addDays(HOJE, -90);
+  // semana não paga (folha e anúncios) continua como atrasada: desde 21/12/2026, até 8 semanas para trás (mesma regra do bot)
+  const dow = new Date(HOJE + 'T12:00:00').getDay();
+  const proxima = addDays(HOJE, (8 - dow) % 7);
+  const corte = ['2026-12-21', addDays(HOJE, -((dow + 6) % 7) - 56)].sort()[1];
+  const primeira = corte < proxima ? corte : proxima;
+  const [pend, pagos, recs, lancMes, folha, folhaPulos] = await Promise.all([
     sbFetch('despesas?select=*&vencimento=not.is.null&pago_em=is.null&order=vencimento.asc,id.asc'),
     sbFetch('despesas?select=*&vencimento=not.is.null&pago_em=not.is.null&order=pago_em.desc,id.desc&limit=15'),
     sbFetch('despesas_recorrentes?select=*&ativo=is.true&dia_vencimento=not.is.null&pago_aos_poucos=is.false'),
     // inclui o mês anterior: itens "vence no mês seguinte" (luz, gás, celular…) têm competência do mês passado
     sbFetch(`despesas?select=recorrente_id,data&recorrente_id=not.is.null&data=gte.${localISO(new Date(ano, mes0 - 1, 1))}&data=lt.${to}`),
     // pagamentos a funcionários/motoboys das últimas semanas (base da previsão das segundas-feiras)
-    sbFetch(`despesas?select=pago_em,vencimento,valor&origem=eq.funcionario&or=(pago_em.gte.${desde},vencimento.gte.${desde})`)
+    sbFetch(`despesas?select=pago_em,vencimento,valor,funcionario_id&origem=eq.funcionario&or=(pago_em.gte.${desde},vencimento.gte.${desde})`),
+    sbFetch(`folha_pulos?select=semana&semana=gte.${desde}`).catch(() => [])
   ]);
 
   const jaLancado = new Set(lancMes.map(d => d.recorrente_id + '|' + String(d.data).slice(0, 7)));
@@ -165,37 +171,58 @@ async function load() {
     kind: 'fixo', id: r.id, rec: r, comp: compDe(r), venc: vencFixo(ano, mes0, r), desc: r.nome,
     sub: r.subcategoria, valor: Number(r.valor_padrao) || 0, parcela: null, previsto: true
   }));
-  // Previsão da folha semanal: toda segunda-feira repete o total pago aos funcionários na última segunda com pagamentos.
-  // Some sozinha quando os pagamentos daquela segunda são lançados.
-  const porSeg = {};
-  folha.forEach(d => { const dia = d.pago_em || d.vencimento; if (dia && new Date(dia + 'T12:00:00').getDay() === 1) porSeg[dia] = (porSeg[dia] || 0) + Number(d.valor); });
+  // Previsão da folha semanal: toda segunda-feira repete o total pago aos funcionários na última segunda com pagamentos (igual ao bot).
+  // Some quando os pagamentos da semana são lançados (metade ou mais da previsão) ou quando é desconsiderada; senão fica como atrasada.
+  const porSeg = {}, quem = {};
+  folha.forEach(d => {
+    const dia = d.pago_em || d.vencimento;
+    if (!dia || new Date(dia + 'T12:00:00').getDay() !== 1) return;
+    porSeg[dia] = (porSeg[dia] || 0) + Number(d.valor);
+    (quem[dia] = quem[dia] || new Set()).add(d.funcionario_id);
+  });
+  const puladas = new Set(folhaPulos.map(p => p.semana));
   const fimDoMes = localISO(new Date(ano, mes0 + 1, 0));
-  for (let m = addDays(HOJE, (8 - new Date(HOJE + 'T12:00:00').getDay()) % 7); m <= fimDoMes; m = addDays(m, 7)) {
-    if (porSeg[m]) continue;
-    const refs = Object.keys(porSeg).filter(k => k < m).sort();
-    const ref = refs[refs.length - 1];
-    if (!ref) break;
-    items.push({ kind: 'previsao', id: m, venc: m, desc: 'Folha semanal (previsão)', sub: 'Folha+Encargos', valor: porSeg[ref], parcela: null,
-      obs: 'Igual ao pago na segunda ' + fmtDate(ref) + '. Lance cada pagamento (ex.: "paguei o Ivan 600" no bot) e esta previsão some.' });
+  for (let m = primeira; m <= fimDoMes; m = addDays(m, 7)) {
+    if (porSeg[m] || puladas.has(m)) continue;
+    const ref = Object.keys(porSeg).filter(k => k < m).sort().pop();
+    if (!ref) continue;
+    // pago fora da segunda, na mesma semana, por quem entrou na segunda de referência
+    const fimSem = addDays(m, 6);
+    const pago = folha.filter(d => { const dia = d.pago_em || d.vencimento; return dia >= m && dia <= fimSem && quem[ref].has(d.funcionario_id); }).reduce((s, d) => s + Number(d.valor), 0);
+    if (pago >= porSeg[ref] / 2) continue;
+    items.push({ kind: 'previsao', id: m, venc: m, desc: 'Folha semanal (previsão)', sub: 'Folha+Encargos', valor: Math.round((porSeg[ref] - pago) * 100) / 100, parcela: null,
+      obs: 'Igual ao pago na segunda ' + fmtDate(ref) + (pago ? ', já descontado o que foi pago' : '') + '. Lance cada pagamento (ex.: "paguei o Ivan 600" no bot) ou mande "desconsiderar a folha".' });
   }
-  // Itens "pagos aos poucos" (ex.: Anúncios Meta, R$ 300 por semana, meta de R$ 1.200 no mês): toda segunda-feira sem pagamento
-  // naquela semana aparece com o valor semanal, limitado ao que falta para a meta do mês. Cada pagamento lançado abate da meta.
+  // Itens "pagos aos poucos" (ex.: Anúncios Meta, R$ 300 por semana, meta de R$ 1.200 no mês): toda segunda-feira sem pagamento aparece
+  // com o valor semanal, limitado ao que falta da meta do mês. Cada pagamento quita a semana em aberto mais antiga (o dobro quita duas).
   try {
     const parciais = await sbFetch('despesas_recorrentes?select=*&ativo=is.true&pago_aos_poucos=is.true&valor_semanal=gt.0');
     if (parciais.length) {
-      const pg = await sbFetch(`despesas?select=recorrente_id,data,pago_em,vencimento,valor&recorrente_id=in.(${parciais.map(r => r.id).join(',')})&data=gte.${from}&data=lt.${to}`);
+      const desdeMes = primeira.slice(0, 7) + '-01';
+      const pg = await sbFetch(`despesas?select=recorrente_id,data,pago_em,vencimento,valor&recorrente_id=in.(${parciais.map(r => r.id).join(',')})&data=gte.${desdeMes}`);
       // semanas "desconsideradas" (pelo bot): não entram na previsão e baixam a meta do mês
-      const pulos = await sbFetch(`recorrentes_pulos?select=recorrente_id,semana&semana=gte.${from}&semana=lt.${to}`).catch(() => []);
+      const pulos = await sbFetch(`recorrentes_pulos?select=recorrente_id,semana&semana=gte.${desdeMes}`).catch(() => []);
       parciais.forEach(r => {
         const meus = pg.filter(d => d.recorrente_id === r.id);
         const meusPulos = pulos.filter(p => p.recorrente_id === r.id).map(p => p.semana);
-        let falta = (Number(r.valor_padrao) || 0) - meusPulos.length * Number(r.valor_semanal) - meus.reduce((s, d) => s + Number(d.valor), 0);
-        for (let m = addDays(HOJE, (8 - new Date(HOJE + 'T12:00:00').getDay()) % 7); m <= fimDoMes && falta > 0.005; m = addDays(m, 7)) {
-          const fimSem = addDays(m, 6);
-          if (meusPulos.includes(m)) continue;
-          if (meus.some(d => { const dia = d.pago_em || d.vencimento; return dia >= m && dia <= fimSem; })) continue; // semana já paga
-          const v = Math.min(Number(r.valor_semanal), falta);
-          falta -= v;
+        const falta = {};
+        const faltaDe = mes => falta[mes] !== undefined ? falta[mes] : (Number(r.valor_padrao) || 0) - meusPulos.filter(s => s.slice(0, 7) === mes).length * Number(r.valor_semanal) - meus.filter(d => String(d.data).slice(0, 7) === mes).reduce((s, d) => s + Number(d.valor), 0);
+        const pagas = new Set();
+        const segundaDe = iso => addDays(iso, -((new Date(iso + 'T12:00:00').getDay() + 6) % 7));
+        meus.forEach(d => { if (!d.pago_em && d.vencimento) pagas.add(segundaDe(d.vencimento)); }); // já lançada em aberto: aparece como conta
+        meus.filter(d => d.pago_em && d.pago_em >= primeira).sort((a, b) => a.pago_em < b.pago_em ? -1 : 1).forEach(d => {
+          let n = Math.max(1, Math.floor(Number(d.valor) / Number(r.valor_semanal) + 0.001));
+          for (let s = primeira; n > 0 && s <= d.pago_em; s = addDays(s, 7)) {
+            if (pagas.has(s) || meusPulos.includes(s)) continue;
+            pagas.add(s); n--;
+          }
+        });
+        for (let m = primeira; m <= fimDoMes; m = addDays(m, 7)) {
+          if (meusPulos.includes(m) || pagas.has(m)) continue;
+          const mes = m.slice(0, 7);
+          const v = Math.min(Number(r.valor_semanal), faltaDe(mes));
+          if (!(v > 0.005)) continue;
+          falta[mes] = faltaDe(mes) - v;
           items.push({ kind: 'fixo', id: r.id + '@' + m, rec: r, parcial: true, comp: from.slice(0, 7), venc: m, desc: r.nome + ' (semana)', sub: r.subcategoria, valor: v, parcela: null, previsto: true,
             obs: 'Pago aos poucos: ' + fmtMoney(r.valor_semanal) + ' por semana, meta de ' + fmtMoney(r.valor_padrao) + ' no mês. Ao pagar, o valor abate da meta.' });
         }
